@@ -1,74 +1,135 @@
 """
 pages/generate.py — страница «Генерация табеля».
 
+Табели медицинского центра и стоматологии формируются независимо друг от друга: у каждого
+режима свой график, свой шаблон и свой файл результата. Режим переключается сверху; месяц
+и год общие.
+
 Публичные атрибуты (читаются из CityClinicApp):
-    src_entry      — поле пути к сводному графику
-    tpl_entry      — поле пути к шаблону
-    dental_entry   — поле пути к графику стоматологии (необязательное)
-    month_combo    — выпадающий список месяца
-    year_entry     — поле года
-    out_entry      — поле пути к результату
-    run_btn        — кнопка запуска
-    status_lbl     — метка статуса
-    progress       — прогресс-бар
-    log_box        — текстовое поле лога
+    mode            — "medical" или "dental" (текущий режим)
+    mode_btn        — переключатель режима
+    month_combo     — выпадающий список месяца
+    year_entry      — поле года
+    src_entry / tpl_entry / out_entry                     — график, шаблон, результат медцентра
+    dental_src_entry / dental_tpl_entry / dental_out_entry — то же для стоматологии
+    run_btn         — кнопка запуска
+    status_lbl      — метка статуса
+    progress        — прогресс-бар
+    log_box         — текстовое поле лога
 """
 import customtkinter as ctk
 
 from ..themes import T, MONTHS
 from ..widgets import UIHelpersMixin
 
+MODES = {"medical": "Медицинский центр", "dental": "Стоматология"}
+RUN_TEXT = "⚡   СГЕНЕРИРОВАТЬ ТАБЕЛЬ"
+
 
 class GeneratePage(ctk.CTkFrame, UIHelpersMixin):
-    """Страница генерации: выбор файлов, месяца и запуск."""
+    """Страница генерации: режим, файлы, месяц и запуск."""
 
     def __init__(self, parent, app):
         ctk.CTkFrame.__init__(self, parent, fg_color="transparent")
         self.app = app
+        self._mode = "medical"
         self.grid_columnconfigure(0, weight=1)
         self._build()
+
+    # ── Режим ─────────────────────────────────────────────────────────────────
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str) -> None:
+        """Показывает файлы выбранного режима. Введённые пути другого режима не теряются."""
+        if mode not in MODES:
+            mode = "medical"
+        self._mode = mode
+        self.mode_btn.set(MODES[mode])
+        for key, card in self._file_cards.items():
+            if key == mode:
+                card.grid()
+            else:
+                card.grid_remove()
+
+    def _on_mode_picked(self, label: str) -> None:
+        for key, text in MODES.items():
+            if text == label:
+                self.set_mode(key)
+                return
 
     # ── Построение ────────────────────────────────────────────────────────────
 
     def _build(self):
-        self._page_title(self, "Генерация табеля", "Выберите файлы, укажите месяц и запустите генерацию")
-
-        # ── Карточка файлов
-        fc = self._card(self)
-        fc.grid(row=2, column=0, sticky="ew", pady=(0, 8))
-        fc.grid_columnconfigure(1, weight=1)
-
-        self.src_entry = self._file_row(fc, 0, "Сводный график", "График 2026.xlsx", self.app._pick_source)
-        self.tpl_entry = self._file_row(fc, 1, "Шаблон табеля", "ГРАФИК врачи шаблон.xlsx", self.app._pick_template)
-        self.dental_entry = self._file_row(
-            fc, 2, "График стоматологии", "Стоматология график 2026.xlsx (необязательно)", self.app._pick_dental
+        self._page_title(
+            self, "Генерация табеля",
+            "Табели медицинского центра и стоматологии формируются отдельно: выберите режим, файлы и месяц",
         )
 
-        ctk.CTkFrame(fc, height=1, fg_color=T("BORDER")).grid(
-            row=3, column=0, columnspan=3, sticky="ew", padx=10, pady=2
+        # ── Режим + месяц и год
+        top = self._card(self)
+        top.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        ti = ctk.CTkFrame(top, fg_color="transparent")
+        ti.pack(fill="x", padx=12, pady=8)
+
+        self._flabel(ti, "Табель").pack(side="left")
+        self.mode_btn = ctk.CTkSegmentedButton(
+            ti, values=list(MODES.values()), command=self._on_mode_picked,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            fg_color=T("BORDER"), selected_color=T("ACCENT"), selected_hover_color=T("ACCENT_LIGHT"),
+            unselected_color=T("BG_DEEP"), unselected_hover_color=T("BG_CARD_HVR"),
+            text_color=T("TEXT_PRI"), height=34,
         )
+        self.mode_btn.pack(side="left", padx=(10, 24))
 
-        self._flabel(fc, "Месяц и год").grid(row=4, column=0, padx=12, pady=8, sticky="w")
-        mf = ctk.CTkFrame(fc, fg_color="transparent")
-        mf.grid(row=4, column=1, sticky="w", padx=(0, 10), pady=6)
-
-        self.month_combo = self._combo(mf, MONTHS, width=150)
+        self._flabel(ti, "Месяц и год").pack(side="left")
+        self.month_combo = self._combo(ti, MONTHS, width=150)
         self.month_combo.set("Март")
         self.month_combo.configure(command=lambda _: self.app._update_out_from_month())
-        self.month_combo.pack(side="left")
+        self.month_combo.pack(side="left", padx=(10, 0))
 
-        self.year_entry = self._entry(mf, placeholder_text="2026", width=80)
+        self.year_entry = self._entry(ti, placeholder_text="2026", width=80)
         self.year_entry.pack(side="left", padx=(8, 0))
         self.year_entry.bind("<KeyRelease>", lambda _: self.app._update_out_from_month())
 
-        ctk.CTkFrame(fc, height=1, fg_color=T("BORDER")).grid(
-            row=5, column=0, columnspan=3, sticky="ew", padx=10, pady=2
-        )
-        self.out_entry = self._file_row(fc, 6, "Сохранить как", "...ГРАФИК врачи.xlsx", self.app._pick_output, save=True)
+        # ── Файлы: по карточке на режим, видна одна
+        holder = ctk.CTkFrame(self, fg_color="transparent")
+        holder.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        holder.grid_columnconfigure(0, weight=1)
+
+        med = self._card(holder)
+        med.grid(row=0, column=0, sticky="ew")
+        med.grid_columnconfigure(1, weight=1)
+        self.src_entry = self._file_row(
+            med, 0, "Сводный график", "График 2026.xlsx",
+            lambda: self.app._pick_open(self.src_entry))
+        self.tpl_entry = self._file_row(
+            med, 1, "Шаблон табеля", "ГРАФИК врачи шаблон.xlsx",
+            lambda: self.app._pick_open(self.tpl_entry, update_out=True))
+        self.out_entry = self._file_row(
+            med, 2, "Сохранить как", "...ГРАФИК врачи.xlsx",
+            lambda: self.app._pick_save(self.out_entry), save=True)
+
+        dent = self._card(holder)
+        dent.grid(row=0, column=0, sticky="ew")
+        dent.grid_columnconfigure(1, weight=1)
+        self.dental_src_entry = self._file_row(
+            dent, 0, "График стоматологии", "Стоматология график 2026.xlsx",
+            lambda: self.app._pick_open(self.dental_src_entry))
+        self.dental_tpl_entry = self._file_row(
+            dent, 1, "Шаблон табеля", "ГРАФИК стоматология шаблон.xlsx",
+            lambda: self.app._pick_open(self.dental_tpl_entry, update_out=True))
+        self.dental_out_entry = self._file_row(
+            dent, 2, "Сохранить как", "...ГРАФИК стоматология.xlsx",
+            lambda: self.app._pick_save(self.dental_out_entry), save=True)
+
+        self._file_cards = {"medical": med, "dental": dent}
 
         # ── Карточка запуска
         run_card = self._card(self)
-        run_card.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+        run_card.grid(row=4, column=0, sticky="ew", pady=(0, 6))
         run_card.grid_columnconfigure(0, weight=1)
 
         ri = ctk.CTkFrame(run_card, fg_color="transparent")
@@ -77,7 +138,7 @@ class GeneratePage(ctk.CTkFrame, UIHelpersMixin):
 
         self.run_btn = ctk.CTkButton(
             ri,
-            text="⚡   СГЕНЕРИРОВАТЬ ТАБЕЛЬ",
+            text=RUN_TEXT,
             font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
             fg_color=T("ACCENT"),
             hover_color=T("ACCENT_LIGHT"),
@@ -105,8 +166,8 @@ class GeneratePage(ctk.CTkFrame, UIHelpersMixin):
 
         # ── Карточка лога
         log_card = self._card(self)
-        log_card.grid(row=4, column=0, sticky="nsew")
-        self.grid_rowconfigure(4, weight=1)
+        log_card.grid(row=5, column=0, sticky="nsew")
+        self.grid_rowconfigure(5, weight=1)
 
         lh = ctk.CTkFrame(log_card, fg_color="transparent")
         lh.pack(fill="x", padx=12, pady=(8, 0))
@@ -137,6 +198,8 @@ class GeneratePage(ctk.CTkFrame, UIHelpersMixin):
         self.log_box.tag_config("days_time", foreground=T("SUCCESS"))
         self.log_box.tag_config("separator", foreground=T("BORDER"))
         self.log_box.configure(state="disabled")
+
+        self.set_mode("medical")
 
     # ── Действия ──────────────────────────────────────────────────────────────
 

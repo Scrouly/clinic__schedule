@@ -4,7 +4,7 @@ app.py — CityClinicApp.
 Главный класс приложения. Отвечает за:
   • загрузку/сохранение конфига и состояния GUI
   • построение боковой панели и навигацию
-  • запуск генерации в отдельном потоке
+  • запуск генерации в отдельном потоке (табель медцентра и табель стоматологии — независимо)
   • синхронизацию конфига с модулями парсера
 """
 import copy
@@ -21,7 +21,7 @@ import webbrowser
 import customtkinter as ctk
 from PIL import Image
 
-from core import auto_schedule, cfgdiff, dental, norms, outfile
+from core import auto_schedule, cfgdiff, norms, outfile
 from core import config as core_config
 from core import holidays as holiday_utils
 
@@ -36,7 +36,7 @@ from .log_handler import (
 )
 from .progress import MainThreadQueue, stage_for
 from .widgets import UIHelpersMixin
-from .pages.generate import GeneratePage
+from .pages.generate import GeneratePage, RUN_TEXT
 from .pages.colors import ColorsPage
 from .pages.keywords import KeywordsPage
 from .pages.holidays import HolidaysPage
@@ -66,6 +66,12 @@ RESOURCE_DIR = _get_resource_dir()
 
 GUI_STATE_FILE = os.path.join(APP_DIR,      "gui_state.json")
 LOGO_PATH      = os.path.join(RESOURCE_DIR, "resources", "logo.png")
+
+# Режимы генерации: название файла-источника для сообщений, префикс имени результата, режим ядра.
+_MODE_INFO = {
+    "medical": {"source": "Сводный график",      "prefix": "ГРАФИК врачи",        "scope": auto_schedule.SCOPE_MEDICAL},
+    "dental":  {"source": "График стоматологии", "prefix": "ГРАФИК стоматология", "scope": auto_schedule.SCOPE_DENTAL},
+}
 
 # Названия разделов настроек для сообщений пользователю (ключи — разделы файла настроек).
 _SECTION_TITLES = {
@@ -124,6 +130,8 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
         # Идёт ли генерация. Нужен, чтобы после смены темы (страница пересоздаётся, кнопка
         # снова активна) нельзя было запустить вторую генерацию поверх первой.
         self._busy = False
+        # Путь результата последней генерации (для кнопки «Открыть папку»): режим мог смениться.
+        self._last_out = ""
 
         # ── Настройки: окно правит свою копию, в рабочие (core_config.CONFIG) и в файл они
         # попадают при сохранении. Файл создаётся при первом сохранении, не при запуске.
@@ -424,16 +432,20 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
                 s = json.load(f)
             gp = self.generate_page
             cp = self.compare_page
+            # Ключ "dental" — график стоматологии (так было и раньше), остальные — новые.
             for key, entry in [
-                ("src",        gp.src_entry),
-                ("tpl",        gp.tpl_entry),
-                ("dental",     gp.dental_entry),
-                ("out",        gp.out_entry),
-                ("cmp_auto",   cp.auto_entry),
-                ("cmp_manual", cp.manual_entry),
+                ("src",         gp.src_entry),
+                ("tpl",         gp.tpl_entry),
+                ("out",         gp.out_entry),
+                ("dental",      gp.dental_src_entry),
+                ("dental_tpl",  gp.dental_tpl_entry),
+                ("dental_out",  gp.dental_out_entry),
+                ("cmp_auto",    cp.auto_entry),
+                ("cmp_manual",  cp.manual_entry),
             ]:
                 if s.get(key):
                     entry.insert(0, s[key])
+            gp.set_mode(s.get("mode", "medical"))
             if s.get("month"):
                 parts = s["month"].split()
                 gp.month_combo.set(parts[0])
@@ -450,11 +462,14 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
             with open(GUI_STATE_FILE, "w", encoding="utf-8") as f:
                 json.dump(
                     {
+                        "mode":       gp.mode,
                         "src":        gp.src_entry.get(),
                         "tpl":        gp.tpl_entry.get(),
-                        "dental":     gp.dental_entry.get(),
-                        "month":      month,
                         "out":        gp.out_entry.get(),
+                        "dental":     gp.dental_src_entry.get(),
+                        "dental_tpl": gp.dental_tpl_entry.get(),
+                        "dental_out": gp.dental_out_entry.get(),
+                        "month":      month,
                         "cmp_auto":   cp.auto_entry.get(),
                         "cmp_manual": cp.manual_entry.get(),
                         "theme":      self._theme_name,
@@ -553,41 +568,39 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
 
     # ── Выбор файлов (колбэки для GeneratePage) ───────────────────────────────
 
-    def _pick_source(self) -> None:
+    def _mode_entries(self, mode: str):
+        """Поля (график, шаблон, результат) выбранного режима."""
+        gp = self.generate_page
+        if mode == "dental":
+            return gp.dental_src_entry, gp.dental_tpl_entry, gp.dental_out_entry
+        return gp.src_entry, gp.tpl_entry, gp.out_entry
+
+    def _pick_open(self, entry, update_out: bool = False) -> None:
         fp = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx *.xls")])
         if fp:
-            self.generate_page.src_entry.delete(0, "end")
-            self.generate_page.src_entry.insert(0, fp)
+            entry.delete(0, "end")
+            entry.insert(0, fp)
+            if update_out:
+                self._update_out_from_month()
 
-    def _pick_template(self) -> None:
-        fp = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx *.xls")])
-        if fp:
-            self.generate_page.tpl_entry.delete(0, "end")
-            self.generate_page.tpl_entry.insert(0, fp)
-            self._update_out_from_month()
-
-    def _pick_dental(self) -> None:
-        fp = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx *.xls")])
-        if fp:
-            self.generate_page.dental_entry.delete(0, "end")
-            self.generate_page.dental_entry.insert(0, fp)
-
-    def _pick_output(self) -> None:
+    def _pick_save(self, entry) -> None:
         fp = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")])
         if fp:
-            self.generate_page.out_entry.delete(0, "end")
-            self.generate_page.out_entry.insert(0, fp)
+            entry.delete(0, "end")
+            entry.insert(0, fp)
 
     def _update_out_from_month(self) -> None:
-        gp  = self.generate_page
-        tpl = gp.tpl_entry.get().strip()
-        if not tpl:
-            return
-        folder = os.path.dirname(tpl)
-        month  = gp.month_combo.get().upper()
-        year   = gp.year_entry.get().strip() or str(date.today().year)
-        gp.out_entry.delete(0, "end")
-        gp.out_entry.insert(0, os.path.join(folder, f"ГРАФИК врачи {month} {year}.xlsx"))
+        """Подставляет имя результата рядом с шаблоном — для каждого режима, у которого шаблон выбран."""
+        gp    = self.generate_page
+        month = gp.month_combo.get().upper()
+        year  = gp.year_entry.get().strip() or str(date.today().year)
+        for mode, info in _MODE_INFO.items():
+            _, tpl_entry, out_entry = self._mode_entries(mode)
+            tpl = tpl_entry.get().strip()
+            if not tpl:
+                continue
+            out_entry.delete(0, "end")
+            out_entry.insert(0, os.path.join(os.path.dirname(tpl), f"{info['prefix']} {month} {year}.xlsx"))
 
     # ── Генерация ─────────────────────────────────────────────────────────────
 
@@ -597,39 +610,37 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
             return
 
         gp   = self.generate_page
-        src  = gp.src_entry.get().strip()
-        tpl  = gp.tpl_entry.get().strip()
-        dental_src = gp.dental_entry.get().strip()  # необязательный
+        mode = gp.mode                                  # медцентр и стоматология — независимо
+        info = _MODE_INFO[mode]
+        src_entry, tpl_entry, out_entry = self._mode_entries(mode)
+        src  = src_entry.get().strip()
+        tpl  = tpl_entry.get().strip()
+        out  = out_entry.get().strip()
         year = gp.year_entry.get().strip() or str(date.today().year)
         month = f"{gp.month_combo.get()} {year}"
-        out  = gp.out_entry.get().strip()
 
         empty = [name for name, value in (
-            ("«Сводный график»", src), ("«Шаблон табеля»", tpl), ("«Сохранить как»", out),
+            (f"«{info['source']}»", src), ("«Шаблон табеля»", tpl), ("«Сохранить как»", out),
         ) if not value]
         if empty:
             messagebox.showwarning("Внимание", "Не заполнено: " + ", ".join(empty) + ".")
             return
         if not os.path.exists(src):
-            messagebox.showerror("Файл не найден", f"Сводный график не найден:\n{src}")
+            messagebox.showerror("Файл не найден", f"{info['source']} не найден:\n{src}")
             return
         if not os.path.exists(tpl):
             messagebox.showerror("Файл не найден", f"Шаблон табеля не найден:\n{tpl}")
-            return
-        if dental_src and not os.path.exists(dental_src):
-            messagebox.showerror("Файл не найден", f"График стоматологии не найден:\n{dental_src}")
             return
         if not year.isdigit() or not (2000 <= int(year) <= 2100):
             messagebox.showwarning("Внимание", "Укажите корректный год (2000–2100).")
             return
         # Результат не должен затирать исходные файлы: иначе пропадёт шаблон или график.
         out_key = os.path.normcase(os.path.abspath(out))
-        protected = [src, tpl] + ([dental_src] if dental_src else [])
-        if out_key in (os.path.normcase(os.path.abspath(p)) for p in protected):
+        if out_key in (os.path.normcase(os.path.abspath(p)) for p in (src, tpl)):
             messagebox.showerror(
                 "Нельзя перезаписать исходный файл",
-                "Путь в поле «Сохранить как» совпадает со сводным графиком, графиком стоматологии "
-                "или шаблоном.\nВыберите другое имя файла для результата.",
+                f"Путь в поле «Сохранить как» совпадает с файлом «{info['source']}» или с шаблоном.\n"
+                "Выберите другое имя файла для результата.",
             )
             return
         if os.path.exists(out):
@@ -659,17 +670,19 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
         self._force_sync_config()
 
         self._busy = True
+        self._last_out = out
         gp.run_btn.configure(state="disabled", text="⏳   Обработка…")
         gp.set_status("Читаю файлы…", T("ACCENT_LIGHT"))
         gp.progress.configure(mode="determinate")
         gp.progress.set(0)
         gp._clear_log()
 
-        threading.Thread(target=self._process, args=(src, tpl, month, out, dental_src), daemon=True).start()
+        threading.Thread(target=self._process, args=(mode, src, tpl, month, out), daemon=True).start()
 
-    def _process(self, src: str, tpl: str, month: str, out: str, dental_src: str = "") -> None:
+    def _process(self, mode: str, src: str, tpl: str, month: str, out: str) -> None:
         post = self.ui_queue.post
         shown = {"stage": None}
+        scope = _MODE_INFO[mode]["scope"]
 
         def apply_progress(v: float) -> None:
             gp = self.generate_page        # страница могла быть пересобрана сменой темы
@@ -684,10 +697,8 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
             self.ui_queue.post_latest("progress", lambda: apply_progress(v))
 
         try:
-            records = auto_schedule.parse_source(src, month, progress_cb=on_progress)
-            if dental_src:
-                records += dental.parse_dental_source(dental_src, month)
-            auto_schedule.fill_template(tpl, records, month, out, progress_cb=on_progress)
+            records = auto_schedule.parse_records(scope, src, month, progress_cb=on_progress)
+            auto_schedule.fill_template(tpl, records, month, out, progress_cb=on_progress, scope=scope)
             post(self._on_success)
         except Exception as e:
             gen_log.error(f"Сбой: {e}")
@@ -701,7 +712,7 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
             self._open_output_folder()
 
     def _open_output_folder(self) -> None:
-        path = self.generate_page.out_entry.get().strip()
+        path = self._last_out
         if path and os.path.exists(path):
             subprocess.Popen(f'explorer /select,"{os.path.abspath(path)}"')
         elif path:
@@ -718,7 +729,7 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
         gp = self.generate_page
         gp.progress.set(0)
         gp.progress.configure(mode="indeterminate")
-        gp.run_btn.configure(state="normal", text="⚡   СГЕНЕРИРОВАТЬ ТАБЕЛЬ")
+        gp.run_btn.configure(state="normal", text=RUN_TEXT)
 
     # ── Закрытие ──────────────────────────────────────────────────────────────
 

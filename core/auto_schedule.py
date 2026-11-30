@@ -2,6 +2,10 @@
 """
 auto_schedule.py — Главный контроллер генерации табеля.
 Содержит бизнес-логику сопоставления врачей и управляет процессом.
+
+Табель медицинского центра и табель стоматологии формируются НЕЗАВИСИМО друг от друга:
+у каждого свой график, свой шаблон и свой результат. Режим задаёт параметр scope
+(SCOPE_MEDICAL / SCOPE_DENTAL); SCOPE_ALL — прежнее поведение «всё в одном шаблоне».
 """
 
 import logging
@@ -23,6 +27,34 @@ from .utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# ─── РЕЖИМЫ ГЕНЕРАЦИИ ─────────────────────────────────────────────────────────
+
+SCOPE_ALL = "all"          # прежнее поведение: основной график + (если есть) стоматология в одном шаблоне
+SCOPE_MEDICAL = "medical"  # только медицинский центр: листы стоматологии в шаблоне не трогаются и удаляются
+SCOPE_DENTAL = "dental"    # только стоматология: весь шаблон — стоматологический, данные — из графика стоматологии
+
+_SCOPE_TITLES = {
+    SCOPE_ALL: "всё в одном шаблоне",
+    SCOPE_MEDICAL: "медицинский центр",
+    SCOPE_DENTAL: "стоматология",
+}
+
+
+def parse_records(scope: str, source_file: str, month_str: str, progress_cb=None) -> list:
+    """Читает график нужного режима: стоматология — по раскладкам core/dental.py,
+    остальное — сводный график медицинского центра."""
+    if scope == SCOPE_DENTAL:
+        return dental.parse_dental_source(source_file, month_str, progress_cb)
+    return parse_source(source_file, month_str, progress_cb=progress_cb)
+
+
+def _sheets_in_scope(sheet_names: list, scope: str) -> list:
+    """Листы с таблицей дней, которые относятся к выбранному режиму.
+    Стоматология: весь шаблон — стоматологический, название листа не важно."""
+    if scope == SCOPE_MEDICAL:
+        return [s for s in sheet_names if not dental.is_dental_sheet(s)]
+    return list(sheet_names)
 
 
 # ─── БИЗНЕС-ЛОГИКА СРАВНЕНИЯ И НАЗНАЧЕНИЯ ─────────────────────────────────────
@@ -425,11 +457,16 @@ def _write_diag_to_excel(wb, rep: DiagReport) -> None:
 
 # ─── ГЛАВНАЯ ФУНКЦИЯ КОНТРОЛЛЕРА ──────────────────────────────────────────────
 
-def fill_template(template_file: str, records: list[DoctorRecord], month_str: str, output_file: str, progress_cb=None):
+def fill_template(template_file: str, records: list[DoctorRecord], month_str: str, output_file: str,
+                  progress_cb=None, scope: str = SCOPE_ALL):
     """Открывает шаблон, передает данные на обработку и сохраняет итоговый файл.
 
-    records — врачи из основного графика и (если задан) из графика стоматологии;
-    стоматологи отличаются признаком dental.is_dental_record()."""
+    records — врачи из графика. Режим scope:
+      • SCOPE_MEDICAL — только медицинский центр: записи стоматологии игнорируются, листы
+        стоматологии (и их лист «Ознакомление») из результата удаляются;
+      • SCOPE_DENTAL  — только стоматология: весь шаблон стоматологический (название листа не важно),
+        записи не-стоматологии игнорируются;
+      • SCOPE_ALL     — прежнее поведение: стоматология — листы с «Стомат» в названии."""
 
     def _prog(v):
         if progress_cb: progress_cb(v)
@@ -456,6 +493,7 @@ def fill_template(template_file: str, records: list[DoctorRecord], month_str: st
         raise
 
     try:
+        logger.info(f"§INFO§ Режим: {_SCOPE_TITLES.get(scope, scope)}")
         sheets = [s for s in wb.sheetnames if 'ознакомление' not in s.lower()]
         template_docs = defaultdict(list)
         sheet_configs = {}
@@ -492,13 +530,44 @@ def fill_template(template_file: str, records: list[DoctorRecord], month_str: st
                         'assigned_schedule': {}
                     })
 
+        # Режим: оставляем только листы своего отделения. Листы другого режима удаляются из
+        # результата, чтобы в табеле медцентра не было пустой стоматологии и наоборот.
+        if scope != SCOPE_ALL:
+            in_scope = _sheets_in_scope(list(sheet_configs), scope)
+            if not in_scope:
+                raise ValueError(
+                    "В шаблоне нет листов медицинского центра: все листы с таблицей относятся к стоматологии. "
+                    "Выберите шаблон медицинского центра." if scope == SCOPE_MEDICAL else
+                    "В шаблоне не найдено ни одного листа с таблицей дней (строка с числами 1–31). "
+                    "Проверьте выбранный шаблон."
+                )
+            dropped = [s for s in sheet_configs if s not in in_scope]
+            for s in dropped:
+                del wb[s]
+                del sheet_configs[s]
+            sheets = [s for s in sheets if s not in dropped]
+            for name in list(template_docs):
+                roles = [r for r in template_docs[name] if r['sheet'] not in dropped]
+                if roles:
+                    template_docs[name] = roles
+                else:
+                    del template_docs[name]
+            if scope == SCOPE_MEDICAL:
+                for s in list(wb.sheetnames):
+                    low = s.lower()
+                    if 'ознакомление' in low and dental.DENTAL_SHEET_MARK in low:
+                        del wb[s]
+
         _prog(0.50)
 
         # Стоматология сопоставляется отдельно (по фамилии и специальности, см. core/dental.py),
         # остальные отделения — по баллам направлений, как раньше.
-        regular_docs, dental_docs = dental.split_template_docs(template_docs)
-        regular_records = [r for r in records if not dental.is_dental_record(r)]
-        dental_records = [r for r in records if dental.is_dental_record(r)]
+        if scope == SCOPE_DENTAL:
+            regular_docs, dental_docs = {}, dict(template_docs)
+        else:
+            regular_docs, dental_docs = dental.split_template_docs(template_docs)
+        regular_records = [] if scope == SCOPE_DENTAL else [r for r in records if not dental.is_dental_record(r)]
+        dental_records = [] if scope == SCOPE_MEDICAL else [r for r in records if dental.is_dental_record(r)]
 
         doctor_found_map = _match_doctors_to_roles(regular_docs, regular_records, diag)
         for doc_name, is_found in dental.match_dental(dental_docs, dental_records, diag).items():
