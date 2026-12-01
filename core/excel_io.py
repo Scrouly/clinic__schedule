@@ -8,7 +8,7 @@ import calendar
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 from openpyxl.comments import Comment
 from openpyxl.formatting.formatting import ConditionalFormattingList
@@ -299,6 +299,8 @@ def get_daily_hours_norm(title: str) -> Optional[float]:
     - Хирург: 6,16 часа/день
     - Травматолог-ортопед: 6,16 часа/день
 
+    Стоматологи сюда не попадают: их нормы задаёт get_dental_day_limits().
+
     Возвращает None, если специальность не в списке выше.
     """
     if not title or not isinstance(title, str):
@@ -323,6 +325,39 @@ def get_daily_hours_norm(title: str) -> Optional[float]:
     elif any(kw in title_lower for kw in ['ортопед', 'травматолог']):
         return 6.16
 
+    return None
+
+
+# Дневные нормы стоматологов-терапевтов, -ортопедов и -хирургов (часов за день).
+# У остальных стоматологов ограничений нет: сколько стоит часов, столько и можно.
+DENTAL_FULL_MIN = 5.28      # ставка 1,0: не менее
+DENTAL_FULL_MAX = 6.6       # ставка 1,0: не более
+DENTAL_PART_MAX = 5.27      # ставка меньше 1,0: не более
+
+_DENTAL_MARK_RE = re.compile(r'(?<![а-яё])стоматолог')
+_DENTAL_SPECIALTY_RE = re.compile(r'(?<![а-яё])(терапевт|ортопед|хирург)')
+
+
+def get_dental_day_limits(title: str) -> Optional[Tuple[Optional[float], float]]:
+    """Дневные границы часов (минимум, максимум) для стоматолога-терапевта, -ортопеда, -хирурга.
+
+    • ставка 1,0           → (DENTAL_FULL_MIN, DENTAL_FULL_MAX);
+    • ставка меньше 1,0    → (None, DENTAL_PART_MAX), нижней границы нет;
+    • ставка больше 1,0 или не указана, другая специальность или не стоматолог → None (правила нет).
+    """
+    if not title or not isinstance(title, str):
+        return None
+    low = title.lower().replace('ё', 'е')
+    if not (_DENTAL_MARK_RE.search(low) and _DENTAL_SPECIALTY_RE.search(low)):
+        return None
+
+    rate = norms.rate_from_title(title)
+    if rate is None:
+        return None
+    if abs(rate - 1.0) < 1e-9:
+        return DENTAL_FULL_MIN, DENTAL_FULL_MAX
+    if rate < 1.0:
+        return None, DENTAL_PART_MAX
     return None
 
 
@@ -458,13 +493,18 @@ def _add_daily_hours_rule(ws, ctx: FillContext, title: str, data_r: int, time_r:
     Не зависит от highlight_enabled — работает всегда, если для должности задана дневная норма
     и распознана ставка.
 
+    Стоматологи-терапевты, -ортопеды, -хирурги (get_dental_day_limits):
+      ставка 1,0       → подсвечиваем часы < 5,28 и часы > 6,6;
+      ставка < 1,0     → подсвечиваем часы > 5,27;
+      ставка > 1,0     → правила нет.
+    Остальные стоматологи — без ограничений.
+
+    Остальные специальности (get_daily_hours_norm):
     Ставка 1,0  → подсвечиваем НЕДОРАБОТКУ: часы < норма (как раньше).
     Ставка 0,25 / 0,5 / 0,75 → логика другая: используем ту же норму (как для 1,0),
     но подсвечиваем ПЕРЕРАБОТКУ — случай, когда врач на неполной ставке фактически
     отработал почти как на полной. Порог — (норма - 0.1), подсветка при hours > порог."""
-    daily_norm = get_daily_hours_norm(title)
-    rate = get_rate_from_title(title)
-    if not (daily_norm and rate and data_r and time_r):
+    if not (data_r and time_r):
         return
 
     hours_col_start = 3
@@ -474,16 +514,32 @@ def _add_daily_hours_rule(ws, ctx: FillContext, title: str, data_r: int, time_r:
 
     # Целевой диапазон заливки — строка времени (time_r)
     time_range = f"{hours_range_start}{time_r}:{hours_range_end}{time_r}"
+    cell_ref = f'{hours_range_start}${data_r}'
+
+    dental_limits = get_dental_day_limits(title)
+    if dental_limits is not None:
+        low, high = dental_limits
+        conditions = []
+        if low is not None:
+            conditions.append(f'{cell_ref}<{low}')
+        conditions.append(f'{cell_ref}>{high}')
+        check = conditions[0] if len(conditions) == 1 else f'OR({", ".join(conditions)})'
+        formula = f'AND(ISNUMBER({cell_ref}), {check})'
+    else:
+        daily_norm = get_daily_hours_norm(title)
+        rate = get_rate_from_title(title)
+        if not (daily_norm and rate):
+            return
+
+        # ISNUMBER отсекает текст (В, П, О, Б) и предотвращает ошибки при парсинге пустых ячеек.
+        if rate == '1.0':
+            formula = f'AND(ISNUMBER({cell_ref}), {cell_ref}<{daily_norm})'
+        else:
+            threshold = round(daily_norm - 0.1, 2)
+            formula = f'AND(ISNUMBER({cell_ref}), {cell_ref}>{threshold})'
 
     orange_hex = "FFA500"
     orange_fill = PatternFill(start_color=orange_hex, end_color=orange_hex, fill_type="solid")
-
-    # ISNUMBER отсекает текст (В, П, О, Б) и предотвращает ошибки при парсинге пустых ячеек.
-    if rate == '1.0':
-        formula = f'AND(ISNUMBER({hours_range_start}${data_r}), {hours_range_start}${data_r}<{daily_norm})'
-    else:
-        threshold = round(daily_norm - 0.1, 2)
-        formula = f'AND(ISNUMBER({hours_range_start}${data_r}), {hours_range_start}${data_r}>{threshold})'
 
     ws.conditional_formatting.add(time_range, FormulaRule(formula=[formula], fill=orange_fill))
 
