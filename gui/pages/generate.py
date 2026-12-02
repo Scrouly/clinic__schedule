@@ -1,20 +1,17 @@
 """
 pages/generate.py — страница «Генерация табеля».
 
-Табели медицинского центра и стоматологии формируются независимо друг от друга, но график у
-клиники один общий: из него медцентр берёт всех, кроме стоматологов, а стоматология — только
-стоматологов (см. core/dental_filter.py). У каждого режима свой шаблон и свой файл результата.
-Режим переключается сверху; месяц, год и общий график — одни на оба режима.
+Табели медицинского центра и стоматологии формируются независимо друг от друга: у каждого режима
+свой график, свой шаблон и свой файл результата. Стоматология берёт данные только из своего графика.
+Режим переключается сверху; месяц и год — одни на оба режима.
 
 Публичные атрибуты (читаются из CityClinicApp):
     mode            — "medical" или "dental" (текущий режим)
     mode_btn        — переключатель режима
     month_combo     — выпадающий список месяца
     year_entry      — поле года
-    src_entry                      — общий график (для обоих режимов)
-    tpl_entry / out_entry          — шаблон и результат медцентра
-    dental_tpl_entry / dental_out_entry — шаблон и результат стоматологии
-    dental_src_entry               — необязательный ОТДЕЛЬНЫЙ график стоматологии
+    src_entry / tpl_entry / out_entry — сводный график, шаблон и результат медцентра
+    dental_src_entry / dental_tpl_entry / dental_out_entry — график, шаблон и результат стоматологии
     run_btn         — кнопка запуска
     status_lbl      — метка статуса
     progress        — прогресс-бар
@@ -68,7 +65,7 @@ class GeneratePage(ctk.CTkFrame, UIHelpersMixin):
     def _build(self):
         self._page_title(
             self, "Генерация табеля",
-            "Табели медцентра и стоматологии формируются отдельно из общего графика: выберите режим, шаблон и месяц",
+            "Табели медцентра и стоматологии формируются отдельно, каждый из своего графика: выберите режим, файлы и месяц",
         )
 
         # ── Режим + месяц и год
@@ -97,39 +94,36 @@ class GeneratePage(ctk.CTkFrame, UIHelpersMixin):
         self.year_entry.pack(side="left", padx=(8, 0))
         self.year_entry.bind("<KeyRelease>", lambda _: self.app._update_out_from_month())
 
-        # ── Файлы. График один общий; шаблон и результат — свои у каждого режима (видны по режиму)
+        # ── Файлы: график, шаблон и результат — свои у каждого режима (видны по режиму)
         files = self._card(self)
         files.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         files.grid_columnconfigure(1, weight=1)
 
-        self.src_entry = self._file_row(
-            files, 0, "Сводный график", "График 2026.xlsx (общий для медцентра и стоматологии)",
-            lambda: self.app._pick_open(self.src_entry))
-        ctk.CTkFrame(files, height=1, fg_color=T("BORDER")).grid(
-            row=1, column=0, columnspan=3, sticky="ew", padx=10, pady=2)
-
         med = ctk.CTkFrame(files, fg_color="transparent")
-        med.grid(row=2, column=0, columnspan=3, sticky="ew")
+        med.grid(row=0, column=0, columnspan=3, sticky="ew")
         med.grid_columnconfigure(1, weight=1)
+        self.src_entry = self._file_row(
+            med, 0, "Сводный график", "График 2026.xlsx",
+            lambda: self.app._pick_open(self.src_entry))
         self.tpl_entry = self._file_row(
-            med, 0, "Шаблон медцентра", "ГРАФИК врачи шаблон.xlsx",
+            med, 1, "Шаблон медцентра", "ГРАФИК врачи шаблон.xlsx",
             lambda: self.app._pick_open(self.tpl_entry, update_out=True))
         self.out_entry = self._file_row(
-            med, 1, "Сохранить как", "...ГРАФИК врачи.xlsx",
+            med, 2, "Сохранить как", "...ГРАФИК врачи.xlsx",
             lambda: self.app._pick_save(self.out_entry), save=True)
 
         dent = ctk.CTkFrame(files, fg_color="transparent")
-        dent.grid(row=2, column=0, columnspan=3, sticky="ew")
+        dent.grid(row=0, column=0, columnspan=3, sticky="ew")
         dent.grid_columnconfigure(1, weight=1)
+        self.dental_src_entry = self._file_row(
+            dent, 0, "График стоматологии", "файл графика стоматологии (.xlsx)",
+            lambda: self.app._pick_open(self.dental_src_entry))
         self.dental_tpl_entry = self._file_row(
-            dent, 0, "Шаблон стоматологии", "ГРАФИК стоматология шаблон.xlsx",
+            dent, 1, "Шаблон стоматологии", "ГРАФИК стоматология шаблон.xlsx",
             lambda: self.app._pick_open(self.dental_tpl_entry, update_out=True))
         self.dental_out_entry = self._file_row(
-            dent, 1, "Сохранить как", "...ГРАФИК стоматология.xlsx",
+            dent, 2, "Сохранить как", "...ГРАФИК стоматология.xlsx",
             lambda: self.app._pick_save(self.dental_out_entry), save=True)
-        self.dental_src_entry = self._file_row(
-            dent, 2, "Отдельный график", "необязательно: только если у стоматологии свой файл графика",
-            lambda: self.app._pick_open(self.dental_src_entry))
 
         self._file_cards = {"medical": med, "dental": dent}
 

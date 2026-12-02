@@ -126,10 +126,10 @@ def test_scope_argument_defaults_to_all():
     assert inspect.signature(auto_schedule.fill_template).parameters["scope"].default == SCOPE_ALL
 
 
-# ── общий график: медцентр и стоматология берутся из одного файла ────────────
+# ── источники: медцентр — сводный график, стоматология — только свой ─────────
 
 def shared_source(tmp_path, extra_docs=()):
-    """Один общий график: терапевт, хирург и стоматолог (в «Консультативном» отделении, как у людей)."""
+    """Сводный график: терапевт, хирург и стоматолог (в «Консультативном» отделении, как у людей)."""
     docs = [
         SrcDoc("Иванов Иван Иванович", ", врач-терапевт (1,0 ст)", "Консультативное", "101",
                [{1: ("09:00-17:00", 8)}]),
@@ -142,26 +142,45 @@ def shared_source(tmp_path, extra_docs=()):
     return make_source_book(str(tmp_path / "shared.xlsx"), docs)
 
 
-def test_shared_graph_is_split_between_medical_and_dental(tmp_path):
-    src = shared_source(tmp_path)
-    med = auto_schedule.parse_records(SCOPE_MEDICAL, src, "Апрель 2026")
-    den = auto_schedule.parse_records(SCOPE_DENTAL, src, "Апрель 2026")
-    assert [r.name for r in med] == ["Иванов И.И.", "Петров П.П."]          # стоматолога в медцентре нет
-    assert [r.name for r in den] == ["Тестов Т.Т."]                        # а в стоматологии — только он
+def dental_source(tmp_path):
+    """График стоматологии: пометки «стоматолог» у врача может не быть — берутся все."""
+    docs = [SrcDoc("Тестов Тест Тестович", ", врач-ортодонт (1,0 ст)", "Консультативное", "25",
+                   [{1: ("10:00-15:00", 5)}])]
+    return make_source_book(str(tmp_path / "dental_graph.xlsx"), docs)
+
+
+def test_medical_skips_dentists_from_the_shared_graph(tmp_path):
+    med = auto_schedule.parse_records(SCOPE_MEDICAL, shared_source(tmp_path), "Апрель 2026")
+    assert [r.name for r in med] == ["Иванов И.И.", "Петров П.П."]
+
+
+def test_dental_reads_every_doctor_of_its_own_graph(tmp_path):
+    den = auto_schedule.parse_records(SCOPE_DENTAL, dental_source(tmp_path), "Апрель 2026")
+    assert [r.name for r in den] == ["Тестов Т.Т."]
     assert den[0].direction == dental.DENTAL_DIRECTION and dental.is_dental_record(den[0])
 
 
-def test_each_tabel_is_filled_from_the_same_graph_independently(tmp_path, april_2026):
-    src = shared_source(tmp_path)
+def test_dental_never_goes_through_the_shared_graph_filter(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(auto_schedule.dental, "parse_dental_source",
+                        lambda src, month, cb=None: calls.append((src, month)) or ["из-графика-стоматологии"])
+    monkeypatch.setattr(auto_schedule.dental_filter, "split_shared",
+                        lambda records: pytest.fail("стоматология не должна отбираться из сводного графика"))
+    assert auto_schedule.parse_records(SCOPE_DENTAL, "стом.xlsx", "Апрель 2026") == ["из-графика-стоматологии"]
+    assert calls == [("стом.xlsx", "Апрель 2026")]
+
+
+def test_each_tabel_is_filled_from_its_own_graph(tmp_path, april_2026):
+    med_src, den_src = shared_source(tmp_path), dental_source(tmp_path)
     med_tpl = make_template_book(str(tmp_path / "med.xlsx"), {"Терапия": [TplDoc("Иванов И.И.", "Врач-терапевт (1,0 ст.)")]})
     den_tpl = make_template_book(str(tmp_path / "den.xlsx"), {"Ортопедия": [TplDoc("Тестов Т.Т.", "врач-стоматолог-ортопед (1,0 ст.)")]})
 
-    med_wb = fill(med_tpl, auto_schedule.parse_records(SCOPE_MEDICAL, src, "Апрель 2026"), tmp_path, SCOPE_MEDICAL)
-    den_wb = fill(den_tpl, auto_schedule.parse_records(SCOPE_DENTAL, src, "Апрель 2026"), tmp_path, SCOPE_DENTAL)
+    med_wb = fill(med_tpl, auto_schedule.parse_records(SCOPE_MEDICAL, med_src, "Апрель 2026"), tmp_path, SCOPE_MEDICAL)
+    den_wb = fill(den_tpl, auto_schedule.parse_records(SCOPE_DENTAL, den_src, "Апрель 2026"), tmp_path, SCOPE_DENTAL)
 
     assert (med_wb["Терапия"].cell(DOC_ROW, DAY1).value, med_wb["Терапия"].cell(DOC_ROW + 1, DAY1).value) == (8, "09:00-17:00")
-    assert (den_wb["Ортопедия"].cell(DOC_ROW, DAY1).value, den_wb["Ортопедия"].cell(DOC_ROW + 1, DAY1).value) == (6, "09:00-15:00")
-    # у каждого табеля в отчёте только свои врачи
+    # смена из графика стоматологии (10–15), а не из сводного (9–15)
+    assert (den_wb["Ортопедия"].cell(DOC_ROW, DAY1).value, den_wb["Ортопедия"].cell(DOC_ROW + 1, DAY1).value) == (5, "10:00-15:00")
     assert "Тестов" not in report_text(med_wb) and "Петров" in report_text(med_wb)      # хирург — «вне шаблона» медцентра
     assert "Иванов" not in report_text(den_wb) and "Петров" not in report_text(den_wb)
 
@@ -173,8 +192,6 @@ def test_dental_marker_is_found_in_department_cabinet_or_hint(tmp_path):
         SrcDoc("Гаммов Гамм Гаммович", ", зубной врач (1,0 ст)", "Консультативное", "3", [{1: ("09:00-10:00", 1)}]),
     ]
     src = make_source_book(str(tmp_path / "s.xlsx"), docs)
-    assert [r.name for r in auto_schedule.parse_records(SCOPE_DENTAL, src, "Апрель 2026")] == \
-        ["Альфов А.А.", "Бетов Б.Б.", "Гаммов Г.Г."]
     assert auto_schedule.parse_records(SCOPE_MEDICAL, src, "Апрель 2026") == []
 
 
@@ -182,27 +199,9 @@ def test_dental_markers_can_be_changed_in_the_config(tmp_path, monkeypatch):
     from core import utils
     docs = [SrcDoc("Альфов Альф Альфович", ", врач-ортодонт (1,0 ст)", "Консультативное", "1", [{1: ("09:00-10:00", 1)}])]
     src = make_source_book(str(tmp_path / "s.xlsx"), docs)
-    assert auto_schedule.parse_records(SCOPE_DENTAL, src, "Апрель 2026") == []
+    assert [r.name for r in auto_schedule.parse_records(SCOPE_MEDICAL, src, "Апрель 2026")] == ["Альфов А.А."]
     monkeypatch.setitem(utils.CONFIG, "dental_markers", ["ортодонт"])
-    assert [r.name for r in auto_schedule.parse_records(SCOPE_DENTAL, src, "Апрель 2026")] == ["Альфов А.А."]
-
-
-def test_no_dentists_in_the_graph_is_reported_in_the_log(tmp_path, caplog):
-    import logging
-    src = make_source_book(str(tmp_path / "s.xlsx"), [
-        SrcDoc("Иванов Иван Иванович", ", врач-терапевт (1,0 ст)", "Консультативное", "101", [{1: ("09:00-17:00", 8)}])])
-    with caplog.at_level(logging.WARNING, logger="core.auto_schedule"):
-        assert auto_schedule.parse_records(SCOPE_DENTAL, src, "Апрель 2026") == []
-    assert any("не найдено врачей-стоматологов" in r.getMessage() for r in caplog.records)
-
-
-def test_separate_dental_graph_is_still_supported(tmp_path, monkeypatch):
-    """Если у стоматологии всё же отдельный файл — читается он, общий график не нужен."""
-    calls = []
-    monkeypatch.setattr(auto_schedule.dental, "parse_dental_source",
-                        lambda src, month, cb=None: calls.append((src, month)) or ["из-отдельного-файла"])
-    assert auto_schedule.parse_records(SCOPE_DENTAL, "общий.xlsx", "Апрель 2026", dental_file="стом.xlsx") == ["из-отдельного-файла"]
-    assert calls == [("стом.xlsx", "Апрель 2026")]
+    assert auto_schedule.parse_records(SCOPE_MEDICAL, src, "Апрель 2026") == []
 
 
 # ── сравнение работает для обоих табелей ────────────────────────────────────

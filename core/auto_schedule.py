@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 SCOPE_ALL = "all"          # прежнее поведение: основной график + (если есть) стоматология в одном шаблоне
 SCOPE_MEDICAL = "medical"  # только медицинский центр: листы стоматологии в шаблоне не трогаются и удаляются
-SCOPE_DENTAL = "dental"    # только стоматология: весь шаблон — стоматологический, данные — стоматологи из общего графика
+SCOPE_DENTAL = "dental"    # только стоматология: весь шаблон — стоматологический, данные — из графика стоматологии
 
 _SCOPE_TITLES = {
     SCOPE_ALL: "всё в одном шаблоне",
@@ -41,30 +41,19 @@ _SCOPE_TITLES = {
 }
 
 
-def parse_records(scope: str, source_file: str, month_str: str, progress_cb=None, dental_file: str = "") -> list:
-    """Читает врачей для выбранного режима.
+def parse_records(scope: str, source_file: str, month_str: str, progress_cb=None) -> list:
+    """Читает врачей для выбранного режима из графика этого режима (source_file).
 
-    График у клиники ОДИН общий: из него медцентр берёт всех, кроме стоматологов, а стоматология —
-    только стоматологов (признак — core/dental_filter.py). dental_file — необязательный ОТДЕЛЬНЫЙ
-    график стоматологии (обе прежние раскладки, см. core/dental.py); если задан, стоматология
-    читается из него, а не из общего."""
-    if scope == SCOPE_DENTAL and dental_file:
-        return dental.parse_dental_source(dental_file, month_str, progress_cb)
+    Стоматология — только из своего графика стоматологии (обе раскладки, см. core/dental.py);
+    сводный график ей не нужен. Медицинский центр — из сводного графика, стоматологи из него
+    пропускаются (признак — core/dental_filter.py)."""
+    if scope == SCOPE_DENTAL:
+        return dental.parse_dental_source(source_file, month_str, progress_cb)
 
     shared = parse_source(source_file, month_str, progress_cb=progress_cb)
-    if scope == SCOPE_DENTAL:
-        _, dentists = dental_filter.split_shared(shared)
-        if dentists:
-            logger.info(f"§INFO§ Стоматология: из общего графика выбрано врачей: {len(dentists)}")
-        else:
-            logger.warning("§WARN§ В общем графике не найдено врачей-стоматологов (ищу «"
-                           + "», «".join(dental_filter.markers())
-                           + "» в отделении, кабинете и пометке у фамилии). Проверьте график и месяц.")
-        return dentists
-
     medical, dentists = dental_filter.split_shared(shared)
     if dentists:
-        logger.info(f"§INFO§ Записей стоматологии в общем графике: {len(dentists)} — "
+        logger.info(f"§INFO§ Записей стоматологии в сводном графике: {len(dentists)} — "
                     f"в табель медицинского центра не включены")
     return medical
 
