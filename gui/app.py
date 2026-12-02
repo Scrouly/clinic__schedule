@@ -569,7 +569,7 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
     # ── Выбор файлов (колбэки для GeneratePage) ───────────────────────────────
 
     def _mode_entries(self, mode: str):
-        """Поля (шаблон, результат) выбранного режима. График общий: gp.src_entry."""
+        """Поля (шаблон, результат) выбранного режима."""
         gp = self.generate_page
         if mode == "dental":
             return gp.dental_tpl_entry, gp.dental_out_entry
@@ -612,9 +612,10 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
         gp   = self.generate_page
         mode = gp.mode                                  # медцентр и стоматология — независимо
         tpl_entry, out_entry = self._mode_entries(mode)
-        shared = gp.src_entry.get().strip()             # общий график
-        separate = gp.dental_src_entry.get().strip() if mode == "dental" else ""   # отдельный (необязательно)
-        src_title, src = ("График стоматологии", separate) if separate else ("Сводный график", shared)
+        # У каждого режима свой график: стоматология сводный не использует.
+        src_title, src_entry = (("График стоматологии", gp.dental_src_entry) if mode == "dental"
+                                else ("Сводный график", gp.src_entry))
+        src = src_entry.get().strip()
         tpl  = tpl_entry.get().strip()
         out  = out_entry.get().strip()
         year = gp.year_entry.get().strip() or str(date.today().year)
@@ -678,9 +679,9 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
         gp.progress.set(0)
         gp._clear_log()
 
-        threading.Thread(target=self._process, args=(mode, shared, tpl, month, out, separate), daemon=True).start()
+        threading.Thread(target=self._process, args=(mode, src, tpl, month, out), daemon=True).start()
 
-    def _process(self, mode: str, src: str, tpl: str, month: str, out: str, dental_file: str = "") -> None:
+    def _process(self, mode: str, src: str, tpl: str, month: str, out: str) -> None:
         post = self.ui_queue.post
         shown = {"stage": None}
         scope = _MODE_INFO[mode]["scope"]
@@ -698,7 +699,7 @@ class CityClinicApp(ctk.CTk, UIHelpersMixin):
             self.ui_queue.post_latest("progress", lambda: apply_progress(v))
 
         try:
-            records = auto_schedule.parse_records(scope, src, month, progress_cb=on_progress, dental_file=dental_file)
+            records = auto_schedule.parse_records(scope, src, month, progress_cb=on_progress)
             auto_schedule.fill_template(tpl, records, month, out, progress_cb=on_progress, scope=scope)
             post(self._on_success)
         except Exception as e:
