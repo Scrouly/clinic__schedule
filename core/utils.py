@@ -334,17 +334,22 @@ def normalize_name(raw) -> Optional[str]:
     return s or None
 
 def normalize_time_legacy(shift_str: str) -> Optional[str]:
-    if not shift_str or shift_str.lower() in ('nan', 'вых', ''): return None
-    if not re.search(r'\d+:\d+', shift_str): return None
-    if '/' in shift_str: return shift_str
+    if not shift_str or shift_str.lower() in ('nan', 'вых', ''):
+        return None
+    normalized = re.sub(r'(?<![:\d])(\d{1,2})[.,](\d{2})(?!\d|:)', r'\1:\2', shift_str)
+    if not re.search(r'\d+:\d+', normalized):
+        return None
+    if '/' in normalized:
+        return normalized
 
     def pad(t: str) -> str:
-        return ('0' + t.strip()) if len(t.strip().split(':')[0]) == 1 else t.strip()
+        t = t.strip()
+        return ('0' + t) if len(t.split(':')[0]) == 1 else t
 
-    if '-' in shift_str:
-        a, b = shift_str.split('-', 1)
+    if '-' in normalized:
+        a, b = normalized.split('-', 1)
         return f"{pad(a)}-{pad(b)}"
-    return shift_str
+    return normalized
 
 @lru_cache(maxsize=8192)
 def _tags_for(text_lower: str, keywords_signature: tuple) -> frozenset:
