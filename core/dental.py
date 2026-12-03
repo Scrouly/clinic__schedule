@@ -17,17 +17,21 @@ dental.py — график стоматологического отделени
 
 Сопоставление с листом шаблона идёт по фамилии (и инициалам, если они есть),
 а не по баллам направлений, как у остальных отделений.
+
+Врач, записанный в графике на несколько ставок сразу (1,25 ст), а в табеле имеющий
+несколько строк (1,0 и 0,25), делится по этим строкам — см. core/dental_split.py.
 """
 
 import logging
 import re
 from collections import defaultdict
+from itertools import combinations
 from typing import Dict, List, Optional, Tuple
 
 from openpyxl import load_workbook
 from pydantic import ValidationError
 
-from . import excel_io, norms
+from . import dental_split, excel_io, norms
 from .config import CONFIG
 from .models import DiagReport, DoctorRecord, Shift
 from .utils import calculate_total_hours, combine_times, yo_to_ye
@@ -308,6 +312,66 @@ def _merge_into(role: dict, schedule: Dict[int, Shift]) -> None:
                 target[day] = shift
 
 
+# ── Врач на несколько ставок → несколько строк табеля ────────────────────────
+
+def _split_roles(roles: List[dict], records: List[DoctorRecord]) -> Optional[List[dict]]:
+    """Строки табеля, между которыми нужно разделить врача, или None, если делить не нужно.
+
+    Делим, когда в графике указана ставка (например, 1,25), ни одна подходящая по специальности
+    строка табеля такой ставки не имеет, а ровно одна комбинация строк (1,0 + 0,25) в сумме
+    даёт ставку из графика. Неоднозначный случай не угадываем — работает прежний выбор строки."""
+    if len(roles) < 2:
+        return None
+    hints = [_spec(rec.spec_hint) for rec in records]
+    rated = [(words, rate) for words, rate in hints if rate is not None]
+    if not rated or any(abs(rate - rated[0][1]) > 1e-9 for _, rate in rated):
+        return None
+    h_words, target = rated[0]
+
+    candidates = []
+    for role in roles:
+        t_words, t_rate = _spec(role["title"])
+        if t_rate is None:
+            continue
+        if h_words and t_words and not (h_words <= t_words or t_words <= h_words):
+            continue
+        candidates.append((role, t_rate))
+    if any(abs(rate - target) < 1e-9 for _, rate in candidates):
+        return None                                   # одна строка подходит по ставке — делить нечего
+    hits = [combo for size in range(2, len(candidates) + 1) for combo in combinations(candidates, size)
+            if abs(sum(rate for _, rate in combo) - target) < 1e-9]
+    if len(hits) != 1:
+        return None
+    return [role for role, _ in hits[0]]
+
+
+def _slot_for(role: dict) -> "dental_split.Slot":
+    """Ставка и дневные границы часов строки табеля (см. excel_io.get_dental_day_limits)."""
+    rate = norms.rate_from_title(role["title"]) or 1.0
+    limits = excel_io.get_dental_day_limits(role["title"])
+    low, high = limits if limits is not None else (None, None)
+    return dental_split.Slot(rate=rate, low=low, high=high)
+
+
+def _distribute_over_roles(name: str, roles: List[dict], records: List[DoctorRecord]) -> None:
+    """Сливает смены врача из всех его записей и раскладывает по строкам табеля."""
+    combined: dict = {"assigned_schedule": {}}
+    for rec in records:
+        _merge_into(combined, rec.schedule)
+    result = dental_split.split_schedule(combined["assigned_schedule"], [_slot_for(r) for r in roles])
+
+    for role, part in zip(roles, result.parts):
+        _merge_into(role, part)
+
+    shares = ", ".join(
+        f"«{role['title']}» — {sum(s.hours for s in part.values()):g} ч"
+        for role, part in zip(roles, result.parts))
+    logger.info(f"§INFO§ Стоматология: {name} записан на несколько ставок, смены разделены по строкам: {shares}")
+    for day, idx, hours in result.problems:
+        logger.warning(f"§WARN§ Стоматология: {name}, день {day:02d}: {hours:g} ч. в строке "
+                       f"«{roles[idx]['title']}» не укладываются в дневные нормы — проверьте вручную.")
+
+
 def match_dental(dental_docs: dict, records: List[DoctorRecord], diag: DiagReport) -> Dict[str, bool]:
     """Раскладывает записи стоматологии по строкам листа шаблона и наполняет диагностический отчёт.
     Возвращает {имя в табеле: найден ли в графике}."""
@@ -327,15 +391,27 @@ def match_dental(dental_docs: dict, records: List[DoctorRecord], diag: DiagRepor
         return found
 
     names = list(dental_docs)
-    assigned: Dict[str, List[Tuple[DoctorRecord, dict, bool]]] = defaultdict(list)
+    by_name: Dict[str, List[DoctorRecord]] = {}
     for rec in records:
         tname = _resolve_name(rec.name, names)
         if tname is None:
             not_in_template(rec)
             continue
-        role, certain = _pick_role(dental_docs[tname], rec)
-        _merge_into(role, rec.schedule)
-        assigned[tname].append((rec, role, certain))
+        by_name.setdefault(tname, []).append(rec)
+
+    assigned: Dict[str, List[Tuple[DoctorRecord, dict, bool]]] = defaultdict(list)
+    for tname, recs in by_name.items():
+        split_roles = _split_roles(dental_docs[tname], recs)
+        if split_roles is not None:
+            _distribute_over_roles(tname, split_roles, recs)
+            for rec in recs:
+                for role in split_roles:
+                    assigned[tname].append((rec, role, True))
+            continue
+        for rec in recs:
+            role, certain = _pick_role(dental_docs[tname], rec)
+            _merge_into(role, rec.schedule)
+            assigned[tname].append((rec, role, certain))
 
     for tname in names:
         found[tname] = bool(assigned.get(tname))
