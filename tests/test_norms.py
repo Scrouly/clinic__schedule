@@ -125,8 +125,19 @@ def test_rules_for_display_uses_saved_table():
 def test_rules_for_display_falls_back_to_legacy_uzd_row():
     cfg = {"hours_control": {"uzd_norm": 33.0}}
     assert norms.rules_for_display(cfg) == [
-        {"keywords": ["ультразвуков", "узд"], "rate": 1.0, "weekly": 33.0}
+        {"keywords": ["ультразвуков", "узд"], "rate": 1.0, "weekly": 33.0},
+        {"keywords": ["стоматолог-терапевт", "стоматолог-ортопед", "стоматолог-хирург"],
+         "rate": 1.0, "weekly": 33.0},
     ]
+
+
+def test_default_rules_dental_week_is_33_on_full_rate_only(clean_config):
+    # апрель 2026: 22 рабочих дня; 33 ч/нед ÷ 5 = 6,6 ч/день
+    assert calculate_monthly_norm("врач-стоматолог-терапевт (1,0 ст.)", 38.5, 35.0, 2026, 4) == 145.2
+    assert calculate_monthly_norm("Врач-стоматолог-хирург (1,0 ст.)", 38.5, 35.0, 2026, 4) == 145.2
+    # неполная ставка и другие стоматологи — базовая норма × доля ставки
+    assert calculate_monthly_norm("врач-стоматолог-ортопед (0,5 ст.)", 38.5, 35.0, 2026, 4) == 84.7
+    assert calculate_monthly_norm("врач-стоматолог-ортодонт (1,0 ст.)", 38.5, 35.0, 2026, 4) == 169.4
 
 
 def test_empty_saved_table_is_kept_empty():
