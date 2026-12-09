@@ -30,6 +30,10 @@ MAX_RATE = 2.0
 # только на полной ставке.
 LEGACY_UZD_KEYWORDS = ["ультразвуков", "узд"]
 
+# Стоматологи-терапевты, -ортопеды и -хирурги: 33-часовая неделя на 1,0 ставки.
+DENTAL_KEYWORDS = ["стоматолог-терапевт", "стоматолог-ортопед", "стоматолог-хирург"]
+DENTAL_WEEKLY = 33.0
+
 
 class NormsError(ValueError):
     """Ошибка ввода норм — текст предназначен для показа пользователю."""
@@ -104,7 +108,12 @@ def parse_norm_rules(rows: Sequence[Tuple[str, str, str]]) -> List[dict]:
 # ── Конфиг ───────────────────────────────────────────────────────────────────
 
 def legacy_rules(uzd_norm: float) -> List[dict]:
-    return [{"keywords": list(LEGACY_UZD_KEYWORDS), "rate": 1.0, "weekly": float(uzd_norm)}]
+    """Нормы по умолчанию, пока таблица в конфиге не сохранена: УЗД и стоматологи на полной ставке.
+    На неполных ставках у них действует базовая норма × доля ставки (как в производственном календаре)."""
+    return [
+        {"keywords": list(LEGACY_UZD_KEYWORDS), "rate": 1.0, "weekly": float(uzd_norm)},
+        {"keywords": list(DENTAL_KEYWORDS), "rate": 1.0, "weekly": DENTAL_WEEKLY},
+    ]
 
 
 def rules_for_display(cfg: dict) -> List[dict]:
