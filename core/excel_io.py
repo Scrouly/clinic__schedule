@@ -535,7 +535,7 @@ def _add_daily_hours_rule(ws, ctx: FillContext, title: str, data_r: int, time_r:
         if rate == '1.0':
             formula = f'AND(ISNUMBER({cell_ref}), {cell_ref}<{daily_norm})'
         else:
-            threshold = round(daily_norm - 0.1, 2)
+            threshold = round(daily_norm - 0.01, 2)
             formula = f'AND(ISNUMBER({cell_ref}), {cell_ref}>{threshold})'
 
     orange_hex = "FFA500"
